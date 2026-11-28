@@ -2,6 +2,7 @@ import { useEffect, useState } from "react";
 import { Link, useNavigate, useParams, useSearchParams } from "react-router-dom";
 import Figure from "../components/Figure";
 import EditQuestion from "../components/EditQuestion";
+import AddAiQuestions from "../components/AddAiQuestions";
 import DeleteDeck from "../components/DeleteDeck";
 import RenameDeck from "../components/RenameDeck";
 import DuplicateDeck, { CopyNamePrompt } from "../components/DuplicateDeck";
@@ -163,7 +164,7 @@ export default function DeckReview() {
             )}
           </div>
           <p className="muted small" style={{ margin: "4px 0 0" }}>
-            Tap a question to see it in full. Answers stay hidden until after you practice{mine ? ", or until you edit a question. You can also delete questions or add your own" : ""}.
+            Tap a question to see it in full. Answers stay hidden until after you practice{mine ? ", or until you edit a question. You can also delete questions, add your own, or have Claude write more" : ""}.
           </p>
           <ul className="qlist" style={{ marginTop: 12 }}>
             {questions.map((q, i) => {
@@ -271,10 +272,25 @@ export default function DeckReview() {
                 }}
               />
             </div>
-          ) : questions.length < 200 && (
-            <button type="button" className="btn btn-small" style={{ marginTop: 12 }} onClick={() => setAdding(true)}>
-              + Add a question
-            </button>
+          ) : (
+            <div className="stack" style={{ gap: 10, marginTop: 12 }}>
+              {questions.length < 200 && (
+                <button type="button" className="btn btn-small" style={{ alignSelf: "flex-start" }} onClick={() => setAdding(true)}>
+                  + Add a question
+                </button>
+              )}
+              <AddAiQuestions
+                deck={deck}
+                have={questions.length}
+                onAdded={() => getQuestions(deck.id).then((qs) => {
+                  const known = new Set(questions.map((q) => q.id));
+                  setQuestions(qs);
+                  setDeck((d) => (d ? { ...d, questionCount: qs.length } : d));
+                  // Open the new ones so the owner sees what was added.
+                  setOpen((o) => new Set([...o, ...qs.filter((q) => !known.has(q.id)).map((q) => q.id)]));
+                })}
+              />
+            </div>
           ))}
         </div>
       </main>

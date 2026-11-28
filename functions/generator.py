@@ -252,6 +252,9 @@ class DeckRequest:
     # questions) for this deck or part. Its teaching-knowledge choice questions may go without a SymPy check.
     exam: str = ""
     exam_plan: list[tuple[str, str, int]] = field(default_factory=list)
+    # Adding questions to a deck that already exists: its topics, and its questions, which the new ones mustn't repeat.
+    topics: list[str] = field(default_factory=list)
+    existing: list[str] = field(default_factory=list)
     # Shared by every part of the deck; None when nobody is watching.
     progress: Progress | None = field(default=None, compare=False, repr=False)
 
@@ -387,6 +390,13 @@ def _initial_prompt(req: DeckRequest) -> str:
             "match its notation and the style of its problems, and write new problems rather than copying its own:\n"
             + req.source
         )
+    if req.existing:
+        lines.append(
+            "These questions are being added to a deck that already exists"
+            + (f" (its topics: {', '.join(req.topics)})" if req.topics else "")
+            + ". Match its style, keep to its topics, and write new questions that don't repeat or closely resemble "
+            "any of the deck's current questions, which are:\n" + "\n".join(f"- {q}" for q in req.existing)
+        )
     if req.parts > 1:
         lines.append(
             f"This is part {req.part} of {req.parts} of a larger deck written in parallel. "
@@ -397,6 +407,19 @@ def _initial_prompt(req: DeckRequest) -> str:
     if req.notes.strip():
         lines.append(f"Student's extra instructions: {req.notes.strip()}")
     return "\n".join(lines)
+
+
+MAX_EXISTING = 120  # the deck's latest questions shown to Claude when adding more, so the prompt stays a sensible size
+
+
+def existing_lines(questions: list[dict]) -> list[str]:
+    """One short line per question already in a deck (its latest MAX_EXISTING), for `DeckRequest.existing`."""
+    out = []
+    for q in questions[-MAX_EXISTING:]:
+        text = " ".join(f"{q.get('prompt') or ''} {q.get('math') or ''}".split())
+        if text:
+            out.append(text[:160] + ("…" if len(text) > 160 else ""))
+    return out
 
 
 MAX_PDF_BYTES = 10 * 1024 * 1024
