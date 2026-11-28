@@ -154,6 +154,11 @@ function ProfileMenu() {
               Manage accounts
             </Link>
           )}
+          {admin && (
+            <Link role="menuitem" className="menu-link" to="/admin/reels" onClick={() => setOpen(false)}>
+              Instagram Reels
+            </Link>
+          )}
           <button role="menuitem" onClick={() => signOut(auth)}>
             Sign out
           </button>

@@ -9,7 +9,6 @@ import RemoveSharedDeck from "../components/RemoveSharedDeck";
 import HidePublicDeck from "../components/HidePublicDeck";
 import PromotionOffer from "../components/PromotionOffer";
 import SharedOfferCard from "../components/SharedOfferCard";
-import DailyReel from "../components/DailyReel";
 import { addSampleDeck, listChallenges, listDecks, listSessions, showHiddenDecks } from "../lib/db";
 import { paceSummary, weakestConcepts } from "../lib/insights";
 import { formatClock } from "../lib/pace";
@@ -206,7 +205,6 @@ export default function Dashboard() {
             <span>Read it →</span>
           </Link>
         )}
-        {account?.isAdmin && <DailyReel />}
         <section className="stack">
           <h1 style={{ fontSize: "clamp(30px, 5vw, 40px)" }}>What do you want to practice?</h1>
           <form
