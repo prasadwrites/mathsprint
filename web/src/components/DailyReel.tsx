@@ -19,7 +19,7 @@ const THEMES: Record<string, string> = {
 const video = (r: Reel) => `/reel/${r.token}.mp4`;
 const dayLabel = (day: string) => new Date(`${day}T12:00:00`).toLocaleDateString(undefined, { weekday: "short", month: "short", day: "numeric" });
 
-/** Admin only, on the home page: Instagram Reels for tutors, made only when the admin asks, to watch, download and post with a caption. */
+/** Admin only, on the Instagram Reels page (/admin/reels): Instagram Reels for tutors, made only when the admin asks, to watch, download and post with a caption. */
 export default function DailyReel() {
   const [reels, setReels] = useState<Reel[] | null>(null);
   const [today, setToday] = useState("");
@@ -70,7 +70,7 @@ export default function DailyReel() {
   return (
     <section className="panel stack reel" aria-labelledby="reel-title">
       <div className="row spread">
-        <h2 id="reel-title">Instagram Reel</h2>
+        <h2 id="reel-title">Latest Reel</h2>
         <button type="button" className="btn btn-small" onClick={another} disabled={making}>
           {making ? "Making a new Reel…" : ready.length ? "Make a new Reel" : "Make a Reel"}
         </button>
