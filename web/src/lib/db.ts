@@ -144,6 +144,8 @@ export interface DeckProgress {
   stage: "reading" | "writing" | "checking" | "fixing" | "saving" | "done" | "failed";
   deckId?: string;
   dropped?: number;
+  /** Adding questions to a deck: how many were added. */
+  added?: number;
   error?: string;
 }
 
@@ -214,6 +216,17 @@ export type NewQuestion = Omit<QuestionEdit, "questionId"> & { type: Question["t
 export async function addQuestion(q: NewQuestion) {
   const call = httpsCallable<NewQuestion, { question: Question }>(functions, "add_question", { timeout: 300_000 });
   return (await call(q)).data.question;
+}
+
+/** Claude writes `count` more questions for the owner's deck, with the settings the deck was made with, checked like a
+ * new deck's. Progress goes to the same record a deck build uses (see `watchDeckProgress`); it ends with `added`. */
+export async function addAiQuestions(input: { deckId: string; count: number; progressId: string; pdf?: string }) {
+  const call = httpsCallable<typeof input, { deckId: string; added: number; dropped: number; questionCount: number }>(
+    functions,
+    "add_ai_questions",
+    { timeout: 1_800_000 },
+  );
+  return (await call(input)).data;
 }
 
 export async function deleteQuestion(deckId: string, questionId: string) {

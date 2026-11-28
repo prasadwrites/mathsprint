@@ -118,6 +118,10 @@ export interface Deck {
   certExam?: string;
   /** That exam's pace, in minutes per question, for the practice's time limit. */
   examPace?: number | null;
+  /** The student's extra instructions when the deck was made. */
+  notes?: string;
+  /** The name of the PDF the deck was made from (the PDF itself isn't kept). */
+  sourcePdf?: string;
 }
 
 /** A public deck as the sign-in page shows it (list_public_decks), without its questions or owner. */

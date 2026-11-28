@@ -32,6 +32,7 @@ open_class_test, submit_class_test - A student signs in with Google (such as a G
 edit_question         - The owner edits one question of their deck; the edit is saved only if its answer checks out
                         (SymPy for math, Claude answering without the key for other subjects; see editing.py).
 add_question          - The owner adds a question of their own to a deck; it's saved only if its answer checks out.
+add_ai_questions      - The owner has Claude write a batch of extra questions for a deck, with the settings it was made with.
 delete_question       - The owner deletes one question from a deck (not its last one).
 delete_deck           - The owner deletes one of their decks with its questions and practice history. The plan count stays.
 share_deck, list_deck_shares, unshare_deck - Pro and Pro Max: the owner shares a deck with another registered user by email,
@@ -106,6 +107,7 @@ import payments
 import posts
 import public_decks
 import teacher_exams
+import more_questions
 import sharing
 import subjects
 from accounts import AccessDenied
@@ -310,7 +312,11 @@ def generate_deck(req: https_fn.CallableRequest) -> dict:
                 request.progress.set_stage("writing")
         request.level = request.level or "High school or college"
         # An exam deck goes straight to the teacher exams page, for every teacher account, under a title naming the exam.
-        cert = {"certExam": exam, "examPace": teacher_exams.minutes_per_question(exam), "title": topic} if exam is not None else None
+        cert = {
+            "certExam": exam, "examPace": teacher_exams.minutes_per_question(exam), "title": topic,
+            # Kept so questions added later (add_ai_questions) cover the same content category.
+            **({"certFocus": focus} if isinstance(focus, int) and not isinstance(focus, bool) else {}),
+        } if exam is not None else None
         result = _build_and_save(db, uid, request.topic, difficulty, request, _clean(data.get("pdfName"), 120) if pdf is not None else "", cert)
         if request.progress:
             request.progress.end(deckId=result["deckId"], dropped=result["dropped"])
@@ -369,13 +375,12 @@ def _subject_list(db) -> list[str]:
     return subjects.listed(snap.get("names") if snap.exists else subjects.STARTERS)
 
 
-def _build_and_save(db, uid: str, topic: str, difficulty: str, request, pdf_name: str = "", extra: dict | None = None) -> dict:
+def _question_docs(result, request) -> tuple[list[dict], int]:
+    """The Firestore documents for the questions Claude wrote and that passed their check, numbered from 0, and how many
+    were left out."""
     from figures import diagram_doc, figure_doc
-    from generator import GenerationError, generate_deck as _generate
+    from generator import GenerationError
 
-    result = _generate(request)
-    if request.progress:
-        request.progress.set_stage("saving")
     docs = [{
         "order": i,
         "prompt": q.prompt,
@@ -405,6 +410,16 @@ def _build_and_save(db, uid: str, topic: str, difficulty: str, request, pdf_name
             d["order"] = i
         if not docs:
             raise GenerationError("No multiple choice questions could be made for that. Try again.")
+    return docs, dropped
+
+
+def _build_and_save(db, uid: str, topic: str, difficulty: str, request, pdf_name: str = "", extra: dict | None = None) -> dict:
+    from generator import generate_deck as _generate
+
+    result = _generate(request)
+    if request.progress:
+        request.progress.set_stage("saving")
+    docs, dropped = _question_docs(result, request)
     deck_ref = db.collection("decks").document()
     batch = db.batch()
     batch.set(deck_ref, {
@@ -3292,6 +3307,79 @@ def add_question(req: https_fn.CallableRequest) -> dict:
     batch.update(deck.reference, {"questionCount": firestore.Increment(1)})
     batch.commit()
     return {"question": {"id": ref.id, **{k: v for k, v in saved.items() if k != "check"}}}
+
+
+@https_fn.on_call(secrets=["ANTHROPIC_API_KEY"], timeout_sec=1800, memory=options.MemoryOption.GB_1)
+def add_ai_questions(req: https_fn.CallableRequest) -> dict:
+    """Has Claude write more questions for the owner's deck with the settings it was made with, checked like a new
+    deck's, and adds the ones that pass to its end. It's the same deck, so the plan's deck count and access code don't
+    come into it; the deck can't grow past the plan's questions per deck. Progress goes to deckProgress like a build.
+    A PDF deck's PDF wasn't kept: the owner may upload it again (`pdf`), or the questions follow the deck as it is."""
+    from generator import DeckRequest, GenerationError, Progress, existing_lines
+
+    uid = _require_user(req)
+    admin = accounts.is_admin(req.auth.token)
+    db = firestore.client()
+    account = _load_account(db, req)
+    if account.get("status") == "suspended":
+        raise _denied("Your account is suspended. Contact the person who runs MathSprint.")
+    data = req.data or {}
+    deck = _owned(db, "decks", data.get("deckId"), uid, "That deck no longer exists.")
+    d = deck.to_dict()
+    current = sorted((q.to_dict() for q in deck.reference.collection("questions").stream()), key=lambda q: q.get("order") or 0)
+    left, most = more_questions.room(account, admin, len(current))
+    if left <= 0:
+        raise _invalid(f"This deck has {len(current)} questions, the most your plan allows in one deck ({most}). Delete some first, or start a new deck.")
+    count = more_questions.count_to_add(data.get("count"), left)
+    pdf = _pdf_bytes(data.get("pdf")) if d.get("sourcePdf") else None
+    request = DeckRequest(**more_questions.settings(d, count), existing=existing_lines(current))
+    progress_ref = _progress_ref(db, uid, data.get("progressId"), count, pdf is not None)
+    if progress_ref is not None:
+        request.progress = Progress(count, lambda snap: progress_ref.set({**snap, "updatedAt": firestore.SERVER_TIMESTAMP}, merge=True))
+    try:
+        from generator import generate_deck as _generate
+
+        if pdf is not None:
+            from generator import read_pdf
+
+            request.source = read_pdf(pdf, request.topic, subject=request.subject).summary
+            if request.progress:
+                request.progress.set_stage("writing")
+        result = _generate(request)
+        if request.progress:
+            request.progress.set_stage("saving")
+        docs, dropped = _question_docs(result, request)
+        # Count again just before saving: another batch or a hand-added question may have landed meanwhile.
+        orders = [q.get("order") or 0 for q in deck.reference.collection("questions").select(["order"]).stream()]
+        have = len(orders)
+        room_now, _ = more_questions.room(account, admin, have)
+        if len(docs) > room_now:
+            dropped += len(docs) - room_now
+            docs = docs[:room_now]
+        if not docs:
+            raise GenerationError(f"This deck is already at the most your plan allows in one deck ({most}).")
+        start = max(orders, default=-1) + 1
+        batch = db.batch()
+        for i, q in enumerate(docs):
+            batch.set(deck.reference.collection("questions").document(), {**q, "order": start + i, "addedByClaude": True, "createdAt": firestore.SERVER_TIMESTAMP})
+        batch.update(deck.reference, {"questionCount": have + len(docs)})
+        batch.commit()
+        if request.progress:
+            request.progress.end(deckId=deck.id, added=len(docs), dropped=dropped)
+        return {"deckId": deck.id, "added": len(docs), "dropped": dropped, "questionCount": have + len(docs)}
+    except Exception as e:
+        if isinstance(e, GenerationError):
+            message = f"{e} ({e.detail})" if admin and e.detail else str(e)
+            code = https_fn.FunctionsErrorCode.FAILED_PRECONDITION
+        else:
+            log.exception("add_ai_questions failed for deck %s", deck.id)
+            detail = f" ({type(e).__name__}: {e})" if admin else ""
+            message, code = f"The questions couldn't be added. Try again.{detail}", https_fn.FunctionsErrorCode.INTERNAL
+        if request.progress:
+            request.progress.end(error=message)
+        raise https_fn.HttpsError(code, message)
+    finally:
+        _record_spend(db)
 
 
 @https_fn.on_call(timeout_sec=60)
