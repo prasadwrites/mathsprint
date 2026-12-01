@@ -159,6 +159,11 @@ function ProfileMenu() {
               Instagram Reels
             </Link>
           )}
+          {admin && (
+            <Link role="menuitem" className="menu-link" to="/admin/mock-tests" onClick={() => setOpen(false)}>
+              SAT &amp; PSAT mock tests
+            </Link>
+          )}
           <button role="menuitem" onClick={() => signOut(auth)}>
             Sign out
           </button>
@@ -196,6 +201,7 @@ export default function TopBar({ back }: { back?: { to: string; label: string } 
               <Link to="/#decks" aria-current={current("#decks")}>My decks</Link>
               <Link to="/#progress" aria-current={current("#progress")}>Progress</Link>
               <Link to="/groups" aria-current={pathname === "/groups" ? "page" : undefined}>Groups</Link>
+              <Link to="/practice-tests" aria-current={pathname === "/practice-tests" ? "page" : undefined}>SAT &amp; PSAT</Link>
               {(admin || account?.isTeacher) && (
                 <Link to="/teacher-exams" aria-current={pathname === "/teacher-exams" ? "page" : undefined}>Teacher exams</Link>
               )}

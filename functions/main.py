@@ -72,6 +72,13 @@ site_stats            - No sign-in: /api/stats, how many AI decks have been buil
 admin_make_reel       - Admin only, on demand: Claude writes a short, fun Instagram Reel for tutors about one everyday
                         headache MathSprint takes care of, and it's animated with music into an MP4 (reels.py, reel_video.py).
 admin_list_reels      - Admin only: the latest Reels with captions.
+admin_list_mocks, admin_create_mock, admin_build_mock_module, admin_get_mock, admin_delete_mock,
+admin_create_mock_link, admin_update_mock_link - Admin only: SAT and PSAT mock tests (mock_exams.py) built module by
+                        module by Claude (mock_exams_writer.py), and public links to them (/mock/TOKEN).
+open_mock, submit_mock_module - No sign-in: anyone takes a mock test from a link, module by module with the real
+                        timing and adaptive second modules, graded here, and sees their estimated score.
+claim_mock            - Saves a finished (or started) mock test to the signed-in account.
+my_mock_tests         - A signed-in student's mock test scores over time, strong and weak areas, and the open tests.
 reel_file             - Serves /reel/TOKEN.mp4, a Reel's video, to play on the admin's home page or download (?download=1).
 """
 
@@ -102,6 +109,7 @@ import credit
 import engagement
 import groups
 import leaderboards
+import mock_exams
 import offers
 import payments
 import posts
@@ -3712,3 +3720,506 @@ def reel_file(req: https_fn.Request) -> https_fn.Response:
     first, last = span
     headers["Content-Range"] = f"bytes {first}-{last}/{len(data)}"
     return https_fn.Response(data[first:last + 1], status=206, mimetype="video/mp4", headers=headers)
+
+
+# --- SAT and PSAT mock tests (mock_exams.py) ----------------------------------------------------------------------
+# mockTests/{id} (+questions) is a test the admin built, module by module. mockLinks/{token} is a public link to one,
+# and mockAttempts/{token} one person's try. All three are read and written only here (firestore.rules).
+
+# A module being built for longer than this has failed (its function timed out), so it can be built again.
+MOCK_BUILD_STALE_MS = 35 * 60 * 1000
+MAX_MOCK_ATTEMPTS = 20000
+
+
+def _mock_test(db, test_id: object):
+    test_id = _clean(test_id, 64)
+    snap = db.collection("mockTests").document(test_id).get() if test_id else None
+    if snap is None or not snap.exists:
+        raise _not_found("That test no longer exists.")
+    return snap
+
+
+def _mock_ready(t: dict) -> bool:
+    mods = t.get("modules") or {}
+    return all((mods.get(k) or {}).get("status") == "ready" for k in mock_exams.MODULES)
+
+
+def _mock_questions(test_ref, key: str) -> list[dict]:
+    docs = [d.to_dict() for d in test_ref.collection("questions").where("module", "==", key).stream()]
+    return sorted(docs, key=lambda q: q.get("order", 0))
+
+
+def _mock_link_row(db, doc) -> dict:
+    l = doc.to_dict()
+    attempts = db.collection("mockAttempts").where("link", "==", doc.id)
+    return {
+        "token": doc.id,
+        "label": l.get("label", ""),
+        "listed": bool(l.get("listed")),
+        "closed": bool(l.get("closed")),
+        "createdAt": _ms(l.get("createdAt")),
+        "plays": _count(attempts),
+        "finished": _count(attempts.where("stage", "==", "done")),
+    }
+
+
+def _mock_row(db, doc, links: list | None = None) -> dict:
+    t = doc.to_dict()
+    now = _now_ms()
+    modules = {}
+    for k in mock_exams.MODULES:
+        m = dict((t.get("modules") or {}).get(k) or {"status": "empty"})
+        if m.get("status") == "building" and now - int(m.get("startedAtMs") or 0) > MOCK_BUILD_STALE_MS:
+            m = {**m, "status": "failed", "error": "The build stopped before it finished. Build it again."}
+        modules[k] = {**{f: m.get(f) for f in ("status", "count", "dropped", "error")}, "target": mock_exams.module_count(k)}
+    if links is None:
+        links = list(db.collection("mockLinks").where("testId", "==", doc.id).stream())
+    return {
+        "id": doc.id,
+        "exam": t.get("exam"),
+        "examName": mock_exams.EXAMS[t.get("exam", "sat")]["fullName"],
+        "title": t.get("title", ""),
+        "createdAt": _ms(t.get("createdAt")),
+        "modules": modules,
+        "ready": _mock_ready(t),
+        "attempts": _count(db.collection("mockAttempts").where("testId", "==", doc.id)),
+        "links": sorted((_mock_link_row(db, l) for l in links), key=lambda r: -(r["createdAt"] or 0)),
+    }
+
+
+@https_fn.on_call(timeout_sec=120)
+def admin_list_mocks(req: https_fn.CallableRequest) -> dict:
+    _require_admin(req)
+    db = firestore.client()
+    links: dict[str, list] = {}
+    for l in db.collection("mockLinks").stream():
+        links.setdefault(l.get("testId"), []).append(l)
+    rows = [_mock_row(db, d, links.get(d.id, [])) for d in db.collection("mockTests").stream()]
+    return {"tests": sorted(rows, key=lambda r: -(r["createdAt"] or 0)), "exams": [mock_exams.layout(e) for e in mock_exams.EXAMS]}
+
+
+@https_fn.on_call()
+def admin_create_mock(req: https_fn.CallableRequest) -> dict:
+    uid = _require_admin(req)
+    db = firestore.client()
+    data = req.data or {}
+    exam = data.get("exam")
+    if not mock_exams.is_exam(exam):
+        raise _invalid("Pick the SAT or the PSAT.")
+    title = _clean(data.get("title"), 80) or f"{mock_exams.EXAMS[exam]['name']} Practice Test"
+    ref = db.collection("mockTests").document()
+    ref.set({
+        "ownerUid": uid,
+        "exam": exam,
+        "title": title,
+        "modules": {k: {"status": "empty"} for k in mock_exams.MODULES},
+        "createdAt": firestore.SERVER_TIMESTAMP,
+    })
+    return _mock_row(db, ref.get(), [])
+
+
+@https_fn.on_call(secrets=["ANTHROPIC_API_KEY"], timeout_sec=1800, memory=options.MemoryOption.GB_1)
+def admin_build_mock_module(req: https_fn.CallableRequest) -> dict:
+    """Admin only: Claude writes one module of a mock test (replacing what it had). Refused once anyone has taken the
+    test, since their results point at its questions."""
+    from generator import GenerationError
+    from mock_exams_writer import write_module
+
+    _require_admin(req)
+    db = firestore.client()
+    data = req.data or {}
+    test = _mock_test(db, data.get("testId"))
+    key = data.get("module")
+    if key not in mock_exams.MODULES:
+        raise _invalid("That module isn't part of the test.")
+    if _count(db.collection("mockAttempts").where("testId", "==", test.id)) > 0:
+        raise _denied("People have already taken this test, so its questions can't change. Make a new test instead.")
+    ref = test.reference
+    now = _now_ms()
+
+    @firestore.transactional
+    def claim(transaction) -> bool:
+        m = ((_txn_data(transaction, ref).get("modules") or {}).get(key)) or {}
+        if m.get("status") == "building" and now - int(m.get("startedAtMs") or 0) < MOCK_BUILD_STALE_MS:
+            return False
+        transaction.update(ref, {f"modules.{key}": {"status": "building", "startedAtMs": now}})
+        return True
+
+    if not claim(db.transaction()):
+        raise _denied("This module is already being built.")
+    try:
+        result = write_module(test.get("exam"), key)
+        writer = db.bulk_writer()
+        for old in ref.collection("questions").where("module", "==", key).stream():
+            writer.delete(old.reference)
+        writer.close()
+        writer = db.bulk_writer()
+        for i, q in enumerate(result.questions):
+            writer.set(ref.collection("questions").document(f"{key}-{i:02d}"), {**q, "order": i})
+        writer.close()
+        ref.update({f"modules.{key}": {"status": "ready", "count": len(result.questions), "dropped": result.dropped, "builtAtMs": _now_ms()}})
+    except Exception as e:
+        if isinstance(e, GenerationError):
+            message = f"{e} ({e.detail})" if e.detail else str(e)
+        else:
+            log.exception("mock module %s of %s failed", key, test.id)
+            message = f"The module couldn't be built. Try again. ({type(e).__name__}: {e})"
+        ref.update({f"modules.{key}": {"status": "failed", "error": message[:500]}})
+        raise https_fn.HttpsError(https_fn.FunctionsErrorCode.FAILED_PRECONDITION, message)
+    finally:
+        _record_spend(db)
+    return _mock_row(db, ref.get())
+
+
+@https_fn.on_call(timeout_sec=60)
+def admin_get_mock(req: https_fn.CallableRequest) -> dict:
+    """Admin only: a test with every question and answer, to look over before sharing it."""
+    _require_admin(req)
+    db = firestore.client()
+    test = _mock_test(db, (req.data or {}).get("testId"))
+    return {
+        **_mock_row(db, test),
+        "questions": {k: _mock_questions(test.reference, k) for k in mock_exams.MODULES},
+    }
+
+
+@https_fn.on_call(timeout_sec=300)
+def admin_delete_mock(req: https_fn.CallableRequest) -> dict:
+    """Admin only: deletes a test with its links and everyone's results on it."""
+    _require_admin(req)
+    db = firestore.client()
+    test = _mock_test(db, (req.data or {}).get("testId"))
+    writer = db.bulk_writer()
+    for coll in ("mockAttempts", "mockLinks"):
+        for d in db.collection(coll).where("testId", "==", test.id).stream():
+            writer.delete(d.reference)
+    writer.close()
+    db.recursive_delete(test.reference)
+    return {"ok": True}
+
+
+@https_fn.on_call()
+def admin_create_mock_link(req: https_fn.CallableRequest) -> dict:
+    uid = _require_admin(req)
+    db = firestore.client()
+    data = req.data or {}
+    test = _mock_test(db, data.get("testId"))
+    if not _mock_ready(test.to_dict()):
+        raise _denied("Build every module of this test before making a link.")
+    ref = db.collection("mockLinks").document(leaderboards.new_token())
+    ref.set({
+        "testId": test.id,
+        "ownerUid": uid,
+        "label": _clean(data.get("label"), 80),
+        # Listed links show on every student's SAT & PSAT page, as well as working for anyone with the link.
+        "listed": bool(data.get("listed", True)),
+        "closed": False,
+        "createdAt": firestore.SERVER_TIMESTAMP,
+    })
+    return _mock_row(db, test)
+
+
+@https_fn.on_call()
+def admin_update_mock_link(req: https_fn.CallableRequest) -> dict:
+    """Admin only: list or unlist a link on students' pages, or close it to new tries (results stay viewable)."""
+    _require_admin(req)
+    db = firestore.client()
+    data = req.data or {}
+    token = _clean(data.get("token"), 64)
+    snap = db.collection("mockLinks").document(token).get() if token else None
+    if snap is None or not snap.exists:
+        raise _not_found("That link no longer exists.")
+    changes = {k: bool(data[k]) for k in ("listed", "closed") if k in data}
+    if changes:
+        snap.reference.update(changes)
+    return _mock_row(db, _mock_test(db, snap.get("testId")))
+
+
+def _mock_link(db, token: object):
+    token = _clean(token, 64)
+    link = db.collection("mockLinks").document(token).get() if token else None
+    if link is None or not link.exists:
+        raise _not_found("This test link doesn't work anymore.")
+    test = db.collection("mockTests").document(link.get("testId")).get()
+    if not test.exists:
+        raise _not_found("This test link doesn't work anymore.")
+    return link, test
+
+
+def _mock_attempt(db, link, attempt_token: object):
+    attempt_token = _clean(attempt_token, 64)
+    snap = db.collection("mockAttempts").document(attempt_token).get() if attempt_token else None
+    if snap is None or not snap.exists or snap.get("link") != link.id:
+        return None
+    return snap
+
+
+def _mock_meta(link, test) -> dict:
+    t = test.to_dict()
+    return {
+        "token": link.id,
+        "title": t.get("title", ""),
+        "closed": bool(link.get("closed")),
+        "ready": _mock_ready(t),
+        **mock_exams.layout(t.get("exam", "sat")),
+    }
+
+
+def _public_mock_question(q: dict) -> dict:
+    return {
+        "passage": q.get("passage", ""),
+        "prompt": q.get("prompt", ""),
+        "math": q.get("math", ""),
+        "figure": q.get("figure"),
+        "type": q.get("type", "choice"),
+        "choices": q.get("choices") or [],
+        "pair": bool(q.get("pair")),
+    }
+
+
+def _mock_result(test, a: dict, viewer: str | None) -> dict:
+    """The score anyone sees, plus (for the account the result is saved to) strong and weak areas and every question
+    with its answer and explanation."""
+    exam = test.get("exam")
+    lo, hi = mock_exams.EXAMS[exam]["section"]
+    mods = a.get("modules") or {}
+    mine = bool(viewer) and a.get("uid") == viewer
+    out = {
+        "scores": a.get("scores"),
+        "sectionRange": [lo, hi],
+        "totalRange": [2 * lo, 2 * hi],
+        "route": a.get("route") or {},
+        "modules": [{
+            "stage": s,
+            "section": mock_exams.STAGE_SECTION[s],
+            "level": mock_exams.MODULES.get((mods.get(s) or {}).get("key", ""), {}).get("level", ""),
+            "right": (mods.get(s) or {}).get("right", 0),
+            "total": (mods.get(s) or {}).get("total", 0),
+        } for s in mock_exams.STAGES],
+        "completedAt": a.get("completedAtMs"),
+        "saved": bool(a.get("uid")),
+        "mine": mine,
+    }
+    if mine:
+        rows = [r for s in mock_exams.STAGES for r in (mods.get(s) or {}).get("rows") or []]
+        out["analysis"] = mock_exams.analysis(rows)
+        review = []
+        for s in mock_exams.STAGES:
+            m = mods.get(s) or {}
+            answers, results = m.get("answers") or {}, m.get("results") or {}
+            for i, q in enumerate(_mock_questions(test.reference, m.get("key", ""))):
+                review.append({
+                    **_public_mock_question(q),
+                    "stage": s,
+                    "number": i + 1,
+                    "domain": q.get("domain", ""),
+                    "skill": q.get("skill", ""),
+                    "difficulty": q.get("difficulty", ""),
+                    "answer": answers.get(str(i), ""),
+                    "correct": bool(results.get(str(i))),
+                    "answerDisplay": q.get("answerDisplay", ""),
+                    "steps": q.get("steps") or [],
+                })
+        out["review"] = review
+    return out
+
+
+def _mock_state(db, link, test, attempt_id: str, a: dict, viewer: str | None, begin: bool = False) -> dict:
+    meta = _mock_meta(link, test)
+    stage = a.get("stage", "rw1")
+    base = {**meta, "attempt": attempt_id, "stage": stage, "saved": bool(a.get("uid"))}
+    if stage == "done":
+        return {**base, "result": _mock_result(test, a, viewer)}
+    route = a.get("route") or {}
+    key = mock_exams.module_for(stage, route)
+    mod = (a.get("modules") or {}).get(stage) or {}
+    now = _now_ms()
+    started = int(mod.get("startedAtMs") or 0)
+    if begin and not started:
+        started = now
+        db.collection("mockAttempts").document(attempt_id).update({f"modules.{stage}": {"key": key, "startedAtMs": now}})
+    section = mock_exams.STAGE_SECTION[stage]
+    info = {
+        "section": section,
+        "sectionName": mock_exams.SECTIONS[section]["name"],
+        "number": 1 if stage in ("rw1", "m1") else 2,
+        "questions": mock_exams.module_count(key),
+        "minutes": mock_exams.SECTIONS[section]["minutes"],
+    }
+    if not started:
+        # Between modules: the intro screen, and before Math the 10-minute break.
+        return {**base, "module": info, "started": False, "breakFromMs": a.get("breakFromMs") if stage == "m1" else None, "now": now}
+    limit = mock_exams.module_seconds(stage)
+    questions = _mock_questions(test.reference, key)
+    return {
+        **base,
+        "module": {**info, "questions": len(questions)},
+        "started": True,
+        "remainingSec": max(0.0, limit - (now - started) / 1000),
+        "questions": [_public_mock_question(q) for q in questions],
+    }
+
+
+@https_fn.on_call()
+def open_mock(req: https_fn.CallableRequest) -> dict:
+    """No sign-in. With just the link: what the test is. With start: a new try (saved to the account if signed in).
+    With an attempt: where that try is (begin starts the module's clock), or its result."""
+    db = firestore.client()
+    data = req.data or {}
+    link, test = _mock_link(db, data.get("token"))
+    viewer = req.auth.uid if req.auth else None
+    attempt = _mock_attempt(db, link, data.get("attempt"))
+    if attempt is None and not data.get("start"):
+        return _mock_meta(link, test)
+    if attempt is None:
+        if link.get("closed") or not _mock_ready(test.to_dict()):
+            raise _denied("This test isn't taking new tries right now.")
+        if _count(db.collection("mockAttempts").where("testId", "==", test.id)) >= MAX_MOCK_ATTEMPTS:
+            raise _denied("This test has been taken as many times as it can be.")
+        ref = db.collection("mockAttempts").document(leaderboards.new_token())
+        a = {
+            "testId": test.id,
+            "link": link.id,
+            "exam": test.get("exam"),
+            "title": test.get("title"),
+            "stage": "rw1",
+            "route": {},
+            "modules": {},
+            **({"uid": viewer} if viewer else {}),
+            "startedAtMs": _now_ms(),
+            "createdAt": firestore.SERVER_TIMESTAMP,
+        }
+        ref.set(a)
+        return _mock_state(db, link, test, ref.id, a, viewer)
+    return _mock_state(db, link, test, attempt.id, attempt.to_dict(), viewer, bool(data.get("begin")))
+
+
+@https_fn.on_call()
+def submit_mock_module(req: https_fn.CallableRequest) -> dict:
+    """Grades the module the attempt is on and moves to the next one: after module 1 of a section, its result picks the
+    easier or harder module 2; after the last module, the scores."""
+    db = firestore.client()
+    data = req.data or {}
+    link, test = _mock_link(db, data.get("token"))
+    attempt = _mock_attempt(db, link, data.get("attempt"))
+    if attempt is None:
+        raise _not_found("This try no longer exists. Open the test link again.")
+    viewer = req.auth.uid if req.auth else None
+    ref = attempt.reference
+    stage = data.get("stage")
+
+    @firestore.transactional
+    def run(transaction) -> dict:
+        a = _txn_data(transaction, ref)
+        if a.get("stage") != stage or stage not in mock_exams.STAGES:
+            return a  # a retry or a second tab: the module was already handed in
+        route = dict(a.get("route") or {})
+        mod = (a.get("modules") or {}).get(stage) or {}
+        if not mod.get("startedAtMs"):
+            raise _invalid("This module hasn't started yet.")
+        key = mod.get("key") or mock_exams.module_for(stage, route)
+        questions = _mock_questions(test.reference, key)
+        now = _now_ms()
+        used = (now - int(mod["startedAtMs"])) / 1000
+        limit = mock_exams.module_seconds(stage)
+        answers = groups.clean_answers(data.get("answers"), len(questions))
+        graded = groups.grade(questions, answers)
+        section = mock_exams.STAGE_SECTION[stage]
+        rows = [{
+            "section": section,
+            "domain": q.get("domain", ""),
+            "skill": q.get("skill", ""),
+            "difficulty": q.get("difficulty", ""),
+            "correct": bool(graded["results"].get(str(i))),
+        } for i, q in enumerate(questions)]
+        changes = {f"modules.{stage}": {
+            **mod,
+            "key": key,
+            "answers": answers,
+            "results": graded["results"],
+            "right": graded["score"],
+            "total": len(questions),
+            "rows": rows,
+            "usedSec": round(min(used, limit)),
+            # Answers that came in well after the clock ran out (a tampered page) are flagged for the admin.
+            **({"late": True} if used > limit + mock_exams.GRACE_SEC else {}),
+            "times": groups.clean_times(data.get("times"), len(questions), min(used, limit)),
+            "submittedAtMs": now,
+        }}
+        nxt = mock_exams.STAGES[mock_exams.STAGES.index(stage) + 1] if stage != "m2" else "done"
+        if stage in ("rw1", "m1"):
+            route[section] = mock_exams.route_after(graded["score"], len(questions))
+            changes["route"] = route
+        if stage == "rw2":
+            changes["breakFromMs"] = now
+        changes["stage"] = nxt
+        if nxt == "done":
+            mods = {**(a.get("modules") or {}), stage: changes[f"modules.{stage}"]}
+            right = {s: (mods.get(s) or {}).get("right", 0) for s in mock_exams.STAGES}
+            totals = {s: (mods.get(s) or {}).get("total", 0) for s in mock_exams.STAGES}
+            changes["scores"] = mock_exams.scores(a.get("exam") or test.get("exam"), route, right, totals)
+            changes["completedAtMs"] = now
+        transaction.update(ref, changes)
+        return None
+
+    run(db.transaction())
+    return _mock_state(db, link, test, attempt.id, ref.get().to_dict(), viewer)
+
+
+@https_fn.on_call()
+def claim_mock(req: https_fn.CallableRequest) -> dict:
+    """Saves a try to the signed-in account: its score joins their progress, and they see strong and weak areas."""
+    uid = _require_user(req)
+    db = firestore.client()
+    data = req.data or {}
+    link, test = _mock_link(db, data.get("token"))
+    attempt = _mock_attempt(db, link, data.get("attempt"))
+    if attempt is None:
+        raise _not_found("This try no longer exists.")
+    owner = attempt.get("uid") if "uid" in attempt.to_dict() else None
+    if owner and owner != uid:
+        raise _denied("This result is saved to another account.")
+    if not owner:
+        attempt.reference.update({"uid": uid, "claimedAtMs": _now_ms()})
+    return _mock_state(db, link, test, attempt.id, attempt.reference.get().to_dict(), uid)
+
+
+@https_fn.on_call(timeout_sec=60)
+def my_mock_tests(req: https_fn.CallableRequest) -> dict:
+    """The signed-in student's SAT and PSAT tries (finished ones with scores, oldest first), strong and weak areas
+    across every finished test, and the tests the admin listed for everyone."""
+    uid = _require_user(req)
+    db = firestore.client()
+    done, going, rows = [], [], []
+    for d in db.collection("mockAttempts").where("uid", "==", uid).stream():
+        a = d.to_dict()
+        row = {
+            "attempt": d.id,
+            "token": a.get("link"),
+            "title": a.get("title", ""),
+            "exam": a.get("exam", "sat"),
+            "examName": mock_exams.EXAMS.get(a.get("exam", "sat"), mock_exams.EXAMS["sat"])["fullName"],
+            "startedAt": a.get("startedAtMs"),
+        }
+        if a.get("stage") == "done":
+            done.append({**row, "scores": a.get("scores"), "completedAt": a.get("completedAtMs"),
+                         "sectionRange": list(mock_exams.EXAMS.get(row["exam"], mock_exams.EXAMS["sat"])["section"])})
+            rows += [r for s in mock_exams.STAGES for r in ((a.get("modules") or {}).get(s) or {}).get("rows") or []]
+        else:
+            going.append({**row, "stage": a.get("stage")})
+    available = []
+    for l in db.collection("mockLinks").where("listed", "==", True).stream():
+        if l.get("closed"):
+            continue
+        t = db.collection("mockTests").document(l.get("testId")).get()
+        if not t.exists or not _mock_ready(t.to_dict()):
+            continue
+        available.append({"token": l.id, "title": t.get("title"), "exam": t.get("exam"),
+                          "examName": mock_exams.EXAMS[t.get("exam")]["fullName"], "createdAt": _ms(l.get("createdAt"))})
+    return {
+        "finished": sorted(done, key=lambda r: r["completedAt"] or 0),
+        "inProgress": sorted(going, key=lambda r: -(r["startedAt"] or 0)),
+        "analysis": mock_exams.analysis(rows),
+        "available": sorted(available, key=lambda r: -(r["createdAt"] or 0)),
+        "layouts": {e: mock_exams.layout(e) for e in mock_exams.EXAMS},
+    }
