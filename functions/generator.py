@@ -255,6 +255,8 @@ class DeckRequest:
     # Adding questions to a deck that already exists: its topics, and its questions, which the new ones mustn't repeat.
     topics: list[str] = field(default_factory=list)
     existing: list[str] = field(default_factory=list)
+    # The whole request written out by the caller (an SAT or PSAT mock test module, mock_writer.py), used as is.
+    brief: str = ""
     # Shared by every part of the deck; None when nobody is watching.
     progress: Progress | None = field(default=None, compare=False, repr=False)
 
@@ -344,6 +346,8 @@ def _ask_plain(client: anthropic.Anthropic, prompt: str, system: str = SYSTEM) -
 
 
 def _initial_prompt(req: DeckRequest) -> str:
+    if req.brief:
+        return req.brief
     mix = (
         "a balanced mix of Easy, Medium and Hard questions"
         if req.difficulty == "Mixed"

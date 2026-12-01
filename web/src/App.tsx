@@ -6,6 +6,7 @@ import { claimChallenge, claimPublicTest, getAccount, redeemOfferCode, savePostD
 import { clearClaim, pendingClaim } from "./lib/challenge";
 import { clearMakeQuiz, clearPublicClaim, pendingMakeQuiz, pendingPublicClaim, type FromPublicTest } from "./lib/publicTest";
 import { clearPostSave, pendingPostSave } from "./lib/questionPost";
+import { claimMock, clearMockClaim, pendingMockClaim } from "./lib/mock";
 import { clearInvite, pendingInvite } from "./lib/invite";
 import { clearRef, pendingRef } from "./lib/signupRef";
 import { clearTerms, pendingTerms } from "./lib/terms";
@@ -16,6 +17,7 @@ import { auth } from "./lib/firebase";
 import type { AccountSummary } from "./lib/types";
 import Accounts from "./pages/Accounts";
 import AdminLinks from "./pages/AdminLinks";
+import AdminMocks from "./pages/AdminMocks";
 import AdminReels from "./pages/AdminReels";
 import CreateDeck from "./pages/CreateDeck";
 import Dashboard from "./pages/Dashboard";
@@ -37,6 +39,8 @@ import ClassTest from "./pages/ClassTest";
 import TestResults from "./pages/TestResults";
 import MemberResult from "./pages/MemberResult";
 import Invite from "./pages/Invite";
+import MockTest from "./pages/MockTest";
+import PracticeTests from "./pages/PracticeTests";
 import Join, { type JoinResult } from "./pages/Join";
 import Upgrade from "./pages/Upgrade";
 
@@ -67,7 +71,7 @@ export default function App() {
   const { pathname } = useLocation();
   // Time on site, for anyone signed in, on every page: link pages included.
   useActivityHeartbeat();
-  if (["/t/", "/class/", "/c/", "/play/", "/p/", "/quiz/", "/q/", "/question/"].some((p) => pathname.startsWith(p)) || pathname === "/plans") {
+  if (["/t/", "/class/", "/c/", "/play/", "/p/", "/quiz/", "/q/", "/question/", "/mock/"].some((p) => pathname.startsWith(p)) || pathname === "/plans") {
     return (
       <Routes>
         <Route path="/t/:token" element={<TakeTest />} />
@@ -82,6 +86,8 @@ export default function App() {
         {/* Where /q/ sends visitors if its link-preview function can't reach the site. */}
         <Route path="/question/:token" element={<PlayQuestionPost />} />
         <Route path="/plans" element={<Plans />} />
+        {/* An SAT or PSAT mock test: anyone can take it; signed-in students' scores are saved. */}
+        <Route path="/mock/:token" element={<MockTest />} />
       </Routes>
     );
   }
@@ -127,8 +133,13 @@ function SignedInApp() {
         const post = pendingPostSave();
         clearPostSave();
         const kept = post && (await savePostDeck(post.token).catch(() => null));
+        // An SAT or PSAT mock test taken (or about to be taken) before signing in: save it, then go back to it.
+        const mock = pendingMockClaim();
+        clearMockClaim();
+        if (mock?.attempt) await claimMock({ token: mock.token, attempt: mock.attempt }).catch(() => {});
         setAccount(a);
         if (joined) return navigate.current("/join", { state: joined });
+        if (mock) return navigate.current(mock.attempt ? `/mock/${mock.token}?a=${mock.attempt}` : `/mock/${mock.token}`);
         if (makeQuiz) {
           const from: FromPublicTest = { title: makeQuiz.title, rank: placed && (placed.saved || placed.already) ? placed.rank : undefined };
           return navigate.current("/create", { state: { fromPublicTest: from } });
@@ -181,6 +192,8 @@ function SignedInApp() {
         <Route path="/admin/engagement" element={<AdminOnly><Engagement /></AdminOnly>} />
         <Route path="/admin/links" element={<AdminOnly><AdminLinks /></AdminOnly>} />
         <Route path="/admin/reels" element={<AdminOnly><AdminReels /></AdminOnly>} />
+        <Route path="/admin/mock-tests" element={<AdminOnly><AdminMocks /></AdminOnly>} />
+        <Route path="/practice-tests" element={<PracticeTests />} />
         <Route path="/upgrade" element={<Upgrade />} />
         <Route path="/invite" element={<Invite />} />
         <Route path="/join" element={<Join />} />

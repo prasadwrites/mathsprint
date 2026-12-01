@@ -135,6 +135,18 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // SAT and PSAT mock tests (with their questions and answers), their public links, and everyone's tries. Only the
+    // Cloud Functions read or write these, so answers never reach a browser before a module is handed in.
+    match /mockTests/{id}/{document=**} {
+      allow read, write: if false;
+    }
+    match /mockLinks/{token} {
+      allow read, write: if false;
+    }
+    match /mockAttempts/{token} {
+      allow read, write: if false;
+    }
+
     // Question posts for social media (with their copy of the deck's questions, answers included). Only the Cloud
     // Functions read or write these, so a visitor sees an answer only after giving theirs.
     match /questionPosts/{token}/{document=**} {

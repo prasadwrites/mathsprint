@@ -38,6 +38,8 @@
       { "source": "/class/**", "destination": "/app.html" },
       { "source": "/play/**", "destination": "/app.html" },
       { "source": "/quiz/**", "destination": "/app.html" },
+      { "source": "/mock/**", "destination": "/app.html" },
+      { "source": "/practice-tests", "destination": "/app.html" },
       { "source": "/question/**", "destination": "/app.html" },
       { "source": "/create", "destination": "/app.html" },
       { "source": "/decks/**", "destination": "/app.html" },
