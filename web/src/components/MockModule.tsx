@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState, type ReactNode } from "react";
 import Figure from "./Figure";
 import { formatClock } from "../lib/pace";
 import type { MockQuestion } from "../lib/mock";
@@ -101,6 +101,7 @@ export default function MockModule({
   questions,
   remainingSec,
   send,
+  tools,
 }: {
   storeKey: string;
   title: string;
@@ -108,6 +109,8 @@ export default function MockModule({
   questions: MockQuestion[];
   remainingSec: number;
   send: (answers: Record<string, string>, times: number[]) => Promise<void>;
+  /** Extra buttons for the header, before the calculator (the "Save progress" button). */
+  tools?: ReactNode;
 }) {
   const N = questions.length;
   const [saved, setSaved] = useState<Saved>(() => load(storeKey, N));
@@ -226,6 +229,7 @@ export default function MockModule({
           {hideClock && left >= 300 ? "––:––" : formatClock(left)}
         </div>
         <div className="mock-tools">
+          {tools}
           {section === "math" && (
             <>
               <button
