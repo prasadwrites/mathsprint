@@ -103,8 +103,79 @@ function Landing({ t, user, onStart, busy }: { t: OpenMock; user: User | null; o
   );
 }
 
+/** Mid-test: save the try to an account so the student can stop and finish later, on any device. Signed out, they sign
+ * up (or sign in) and come straight back to the test; signed in, one press saves it. */
+function SaveProgress({
+  t,
+  user,
+  onSave,
+  busy,
+  during,
+  onClose,
+}: {
+  t: OpenMock;
+  user: User | null;
+  onSave: () => void;
+  busy: boolean;
+  during?: boolean;
+  onClose?: () => void;
+}) {
+  const navigate = useNavigate();
+  if (t.saved) {
+    if (during) return null;
+    return (
+      <p className="mock-saved">
+        ✓ <b>Your progress is saved to your account.</b> You can stop here and finish later on any device: sign in and open{" "}
+        <Link to="/practice-tests">SAT &amp; PSAT</Link>.
+      </p>
+    );
+  }
+  return (
+    <section className="panel stack cta-panel mock-save" aria-label="Save your progress">
+      <div className="row spread">
+        <h2>Save your progress</h2>
+        {onClose && (
+          <button type="button" className="btn btn-small" onClick={onClose}>
+            Keep testing
+          </button>
+        )}
+      </div>
+      <p>
+        {user ? "Save this test to your account" : <><b>Sign up free</b> (or sign in) to save this test</>} and you can stop at any point and pick
+        up where you left off later, on this device or another one. You also get your score saved, your strong and weak areas, and your progress
+        from test to test.
+      </p>
+      {during && (
+        <p className="muted small">
+          The module clock keeps running while you {user ? "save" : "sign up"}, and you come straight back to this question. Your answers in this
+          module stay on this device until you hand it in, so to switch devices, stop between modules.
+        </p>
+      )}
+      <div>
+        {user ? (
+          <button type="button" className="btn btn-primary" disabled={busy} onClick={onSave}>
+            {busy ? "Saving…" : "Save to my account"}
+          </button>
+        ) : (
+          <button
+            type="button"
+            className="btn btn-primary"
+            onClick={() => {
+              rememberMockClaim(t.token, t.attempt!);
+              tagSignupRef("mock-test");
+              navigate("/");
+            }}
+          >
+            Sign up free to save my progress
+          </button>
+        )}
+      </div>
+    </section>
+  );
+}
+
 /** Between modules: the module about to start, or the break before Math. */
-function Between({ t, onBegin, busy }: { t: OpenMock; onBegin: () => void; busy: boolean }) {
+function Between({ t, user, onBegin, onSave, busy }: { t: OpenMock; user: User | null; onBegin: () => void; onSave: () => void; busy: boolean }) {
   const m = t.module!;
   const [now, setNow] = useState(Date.now());
   const offset = (t.now ?? Date.now()) - Date.now(); // the server's clock, so the break is right on a wrong device clock
@@ -141,6 +212,8 @@ function Between({ t, onBegin, busy }: { t: OpenMock; onBegin: () => void; busy:
           </button>
         </div>
       </div>
+      {/* The module clock hasn't started, so this is the best moment to stop and save. */}
+      <SaveProgress t={t} user={user} onSave={onSave} busy={busy} />
     </div>
   );
 }
@@ -212,6 +285,7 @@ export default function MockTest() {
   const [t, setT] = useState<OpenMock | null>(null);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [saving, setSaving] = useState(false); // the "Save progress" panel open during a module
 
   const show = useCallback(
     (next: OpenMock) => {
@@ -256,6 +330,7 @@ export default function MockTest() {
   };
 
   const testing = t?.started && t.questions && t.stage && t.stage !== "done";
+  const save = () => act(() => claimMock({ token, attempt: t!.attempt! }));
   return (
     <div className="wrap" style={{ maxWidth: testing ? 1200 : 820 }}>
       <div className="stack">
@@ -263,8 +338,12 @@ export default function MockTest() {
         {!t ? (
           error ? <p className="error">{error}</p> : <span className="spinner" />
         ) : t.result ? (
-          <Result t={t} user={user ?? null} busy={busy} onSave={() => act(() => claimMock({ token, attempt: t.attempt! }))} />
+          <Result t={t} user={user ?? null} busy={busy} onSave={save} />
         ) : testing ? (
+          <>
+          {saving && !t.saved && (
+            <SaveProgress t={t} user={user ?? null} busy={busy} onSave={save} during onClose={() => setSaving(false)} />
+          )}
           <MockModule
             key={`${t.attempt}-${t.stage}`}
             storeKey={answersKey(token, t.attempt!, t.stage!)}
@@ -273,10 +352,30 @@ export default function MockTest() {
             questions={t.questions!}
             remainingSec={t.remainingSec ?? 0}
             send={send}
+            tools={
+              t.saved ? (
+                <span className="mock-saved-tag" title="Saved to your account: you can stop between modules and finish later on any device">
+                  ✓ Saved
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  className="btn btn-small"
+                  aria-pressed={saving}
+                  onClick={() => {
+                    setSaving(!saving);
+                    window.scrollTo(0, 0);
+                  }}
+                >
+                  Save progress
+                </button>
+              )
+            }
           />
+          </>
         ) : t.attempt && t.module ? (
           <>
-            <Between t={t} busy={busy} onBegin={() => act(() => openMock({ token, attempt: t.attempt, begin: true }))} />
+            <Between t={t} user={user ?? null} busy={busy} onSave={save} onBegin={() => act(() => openMock({ token, attempt: t.attempt, begin: true }))} />
             <button
               type="button"
               className="btn-link small"
